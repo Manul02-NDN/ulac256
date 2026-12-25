@@ -250,7 +250,7 @@ void WorkerPool::place_worker(uint32_t id) {
     if (cpu_of_[id] >= 0) {
         cpu_set_t s;
         CPU_ZERO(&s);
-        CPU_SET(cpu_of_[id], &s);
+        CPU_SET(static_cast<size_t>(cpu_of_[id]), &s);
         sched_setaffinity(0, sizeof(s), &s);
     }
 #else
