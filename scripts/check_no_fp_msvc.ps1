@@ -9,8 +9,11 @@ param([Parameter(Mandatory = $true)][string]$Build)
 $ErrorActionPreference = 'Stop'
 
 $core = @('ulac_lpc','ulac_rans4','ulac_codec','ulac_packet','ulac_fec','ulac_plc','ulac_rx_matrix',
-          'ulac_asrc','ulac_pll','ulac_playout','ulac_abr','ulac_avsync','ulac_av_bridge')
+          'ulac_asrc','ulac_pll','ulac_playout','ulac_abr','ulac_avsync','ulac_av_bridge','ulac_simd_avx2')
 $dir  = Join-Path $Build 'CMakeFiles\ulac256.dir'
+if (-not (Test-Path $dir -PathType Container)) {
+    $dir = Join-Path $Build 'ulac256.dir\Release'
+}
 
 $fp = '^(v?(add|sub|mul|div|sqrt|rsqrt|rcp|max|min|cmp\w*|comi|ucomi|round|addsub|hadd|hsub|dp)[sp][sd]' +
       '|vf(n?m)(add|sub|addsub|subadd)\d*[sp][sd]' +

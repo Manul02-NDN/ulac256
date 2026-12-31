@@ -1,13 +1,12 @@
 #include "ulac_internal.hpp"
+#include "ulac/ulac_cpu_simd.hpp"
+#include "ulac_simd_avx2.hpp"
 
 #include <cstring>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define ULAC_LPC_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define ULAC_LPC_AVX2 1
 #elif defined(__SSSE3__) || defined(__SSE4_1__)
 #include <tmmintrin.h>
 #define ULAC_LPC_SSE 1
@@ -103,20 +102,13 @@ inline int64_t dot_i32_to_i64(const int32_t *a, const int32_t *b, uint32_t len) 
     }
     const int64x2_t tot = vaddq_s64(acc0, acc1);
     sum = vgetq_lane_s64(tot, 0) + vgetq_lane_s64(tot, 1);
-#elif defined(ULAC_LPC_AVX2)
-    __m256i acc = _mm256_setzero_si256();
-    for (; i + 8u <= len; i += 8u) {
-        const __m256i va     = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i));
-        const __m256i vb     = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i));
-        const __m256i va_odd = _mm256_srli_epi64(va, 32);
-        const __m256i vb_odd = _mm256_srli_epi64(vb, 32);
-        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(va, vb));
-        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(va_odd, vb_odd));
+#else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        return ulac::simd::lpc_dot_i32_to_i64_avx2(a, b, len);
     }
-    alignas(32) int64_t tmp[4];
-    _mm256_store_si256(reinterpret_cast<__m256i *>(tmp), acc);
-    sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
-#elif defined(ULAC_LPC_SSE)
+#endif
+#if defined(ULAC_LPC_SSE)
     /* Pure integer SSE2/SSSE3 32x32->64 signed multiply-add without FP */
     for (; i + 4u <= len; i += 4u) {
         sum += static_cast<int64_t>(a[i + 0u]) * static_cast<int64_t>(b[i + 0u]) +
@@ -124,6 +116,7 @@ inline int64_t dot_i32_to_i64(const int32_t *a, const int32_t *b, uint32_t len) 
                static_cast<int64_t>(a[i + 2u]) * static_cast<int64_t>(b[i + 2u]) +
                static_cast<int64_t>(a[i + 3u]) * static_cast<int64_t>(b[i + 3u]);
     }
+#endif
 #endif
 
     for (; i < len; ++i) {
@@ -152,26 +145,13 @@ inline void autocorr9(const int32_t *x, uint32_t n, int64_t r[kLpcMaxOrder + 1])
 #undef ULAC_AC_LAG
     }
     for (int k = 0; k < 9; ++k) { const int64x2_t t = vaddq_s64(lo[k], hi[k]); r[k] = vgetq_lane_s64(t, 0) + vgetq_lane_s64(t, 1); }
-#elif defined(ULAC_LPC_AVX2)
-    alignas(32) int32_t xp[kAcMaxN + 24u];
-    std::memcpy(xp, x, n * sizeof(int32_t));
-    std::memset(xp + n, 0, 24u * sizeof(int32_t));
-    __m256i acc[9];
-    for (int k = 0; k < 9; ++k) acc[k] = _mm256_setzero_si256();
-    for (uint32_t i = 0u; i < n; i += 8u) {
-        const __m256i b  = _mm256_load_si256(reinterpret_cast<const __m256i *>(xp + i));
-        const __m256i bo = _mm256_srli_epi64(b, 32);
-        for (int k = 0; k < 9; ++k) {
-            const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xp + i + k));
-            acc[k] = _mm256_add_epi64(acc[k], _mm256_add_epi64(_mm256_mul_epi32(a, b), _mm256_mul_epi32(_mm256_srli_epi64(a, 32), bo)));
-        }
-    }
-    for (int k = 0; k < 9; ++k) {
-        alignas(32) int64_t t[4];
-        _mm256_store_si256(reinterpret_cast<__m256i *>(t), acc[k]);
-        r[k] = t[0] + t[1] + t[2] + t[3];
-    }
 #else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::lpc_autocorr9_avx2(x, n, r);
+        return;
+    }
+#endif
     for (uint32_t k = 0u; k <= kLpcMaxOrder; ++k) r[k] = dot_i32_to_i64(x + k, x, n - k);
 #endif
 }

@@ -1,5 +1,7 @@
 #include "ulac_asrc.hpp"
 #include "ulac_worker_pool.hpp"
+#include "ulac/ulac_cpu_simd.hpp"
+#include "ulac_simd_avx2.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -7,9 +9,6 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define ULAC_ASRC_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define ULAC_ASRC_AVX2 1
 #endif
 
 namespace ulac::sync {
@@ -29,61 +28,26 @@ inline int32_t *align64_i32(int32_t *p) {
     return p + ((64u - (a & 63u)) & 63u) / sizeof(int32_t);
 }
 
-/* rows[k][0..n) -> out[t * 8 + k]; AVX2 does 8 x 8 blocks with unpack/permute (pure data movement) */
+/* rows[k][0..n) -> out[t * 8 + k]; runtime AVX2 does 8 x 8 blocks with unpack/permute (pure data movement) */
 inline void transpose8(const int32_t *const rows[8], uint32_t n, int32_t *out) {
-    uint32_t t = 0u;
-#if defined(ULAC_ASRC_AVX2)
-    for (; t + 8u <= n; t += 8u) {
-        __m256i r[8];
-        for (uint32_t k = 0u; k < 8u; ++k) r[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rows[k] + t));
-        const __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]), a1 = _mm256_unpackhi_epi32(r[0], r[1]);
-        const __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]), a3 = _mm256_unpackhi_epi32(r[2], r[3]);
-        const __m256i a4 = _mm256_unpacklo_epi32(r[4], r[5]), a5 = _mm256_unpackhi_epi32(r[4], r[5]);
-        const __m256i a6 = _mm256_unpacklo_epi32(r[6], r[7]), a7 = _mm256_unpackhi_epi32(r[6], r[7]);
-        const __m256i b0 = _mm256_unpacklo_epi64(a0, a2), b1 = _mm256_unpackhi_epi64(a0, a2);
-        const __m256i b2 = _mm256_unpacklo_epi64(a1, a3), b3 = _mm256_unpackhi_epi64(a1, a3);
-        const __m256i b4 = _mm256_unpacklo_epi64(a4, a6), b5 = _mm256_unpackhi_epi64(a4, a6);
-        const __m256i b6 = _mm256_unpacklo_epi64(a5, a7), b7 = _mm256_unpackhi_epi64(a5, a7);
-        int32_t *d = out + static_cast<size_t>(t) * 8u;
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d +  0), _mm256_permute2x128_si256(b0, b4, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d +  8), _mm256_permute2x128_si256(b1, b5, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 16), _mm256_permute2x128_si256(b2, b6, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 24), _mm256_permute2x128_si256(b3, b7, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 32), _mm256_permute2x128_si256(b0, b4, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 40), _mm256_permute2x128_si256(b1, b5, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 48), _mm256_permute2x128_si256(b2, b6, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(d + 56), _mm256_permute2x128_si256(b3, b7, 0x31));
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::asrc_transpose8_avx2(rows, n, out);
+        return;
     }
 #endif
-    for (; t < n; ++t) for (uint32_t k = 0u; k < 8u; ++k) out[static_cast<size_t>(t) * 8u + k] = rows[k][t];
+    for (uint32_t t = 0u; t < n; ++t) for (uint32_t k = 0u; k < 8u; ++k) out[static_cast<size_t>(t) * 8u + k] = rows[k][t];
 }
 
 /* inverse: in[t * 8 + k] -> rows[k][0..n) (an 8 x 8 transpose is its own inverse: same network, rows <-> blocks) */
 inline void untranspose8(const int32_t *in, uint32_t n, int32_t *const rows[8]) {
-    uint32_t t = 0u;
-#if defined(ULAC_ASRC_AVX2)
-    for (; t + 8u <= n; t += 8u) {
-        __m256i r[8];
-        for (uint32_t k = 0u; k < 8u; ++k) r[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in + (static_cast<size_t>(t) + k) * 8u));
-        const __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]), a1 = _mm256_unpackhi_epi32(r[0], r[1]);
-        const __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]), a3 = _mm256_unpackhi_epi32(r[2], r[3]);
-        const __m256i a4 = _mm256_unpacklo_epi32(r[4], r[5]), a5 = _mm256_unpackhi_epi32(r[4], r[5]);
-        const __m256i a6 = _mm256_unpacklo_epi32(r[6], r[7]), a7 = _mm256_unpackhi_epi32(r[6], r[7]);
-        const __m256i b0 = _mm256_unpacklo_epi64(a0, a2), b1 = _mm256_unpackhi_epi64(a0, a2);
-        const __m256i b2 = _mm256_unpacklo_epi64(a1, a3), b3 = _mm256_unpackhi_epi64(a1, a3);
-        const __m256i b4 = _mm256_unpacklo_epi64(a4, a6), b5 = _mm256_unpackhi_epi64(a4, a6);
-        const __m256i b6 = _mm256_unpacklo_epi64(a5, a7), b7 = _mm256_unpackhi_epi64(a5, a7);
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[0] + t), _mm256_permute2x128_si256(b0, b4, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[1] + t), _mm256_permute2x128_si256(b1, b5, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[2] + t), _mm256_permute2x128_si256(b2, b6, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[3] + t), _mm256_permute2x128_si256(b3, b7, 0x20));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[4] + t), _mm256_permute2x128_si256(b0, b4, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[5] + t), _mm256_permute2x128_si256(b1, b5, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[6] + t), _mm256_permute2x128_si256(b2, b6, 0x31));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows[7] + t), _mm256_permute2x128_si256(b3, b7, 0x31));
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::asrc_untranspose8_avx2(in, n, rows);
+        return;
     }
 #endif
-    for (; t < n; ++t) for (uint32_t k = 0u; k < 8u; ++k) rows[k][t] = in[static_cast<size_t>(t) * 8u + k];
+    for (uint32_t t = 0u; t < n; ++t) for (uint32_t k = 0u; k < 8u; ++k) rows[k][t] = in[static_cast<size_t>(t) * 8u + k];
 }
 
 } /* namespace */
@@ -204,32 +168,12 @@ int32_t PolyphaseAsrc::convolve_32_simd(
     const int64_t y0 = (acc0 + (1LL << 23)) >> 24;
     const int64_t y1 = (acc1 + (1LL << 23)) >> 24;
     return static_cast<int32_t>(y0 + (((y1 - y0) * static_cast<int64_t>(alpha_q15) + 16384LL) >> 15));
-#elif defined(ULAC_ASRC_AVX2)
-    __m256i sum0 = _mm256_setzero_si256();
-    __m256i sum1 = _mm256_setzero_si256();
-    for (uint32_t t = 0u; t < 32u; t += 8u) {
-        const __m256i vx      = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x32 + t));
-        const __m256i vh0     = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(h0 + t));
-        const __m256i vh1     = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(h1 + t));
-        const __m256i vx_odd  = _mm256_srli_epi64(vx, 32);
-        const __m256i vh0_odd = _mm256_srli_epi64(vh0, 32);
-        const __m256i vh1_odd = _mm256_srli_epi64(vh1, 32);
-
-        sum0 = _mm256_add_epi64(sum0, _mm256_mul_epi32(vx, vh0));
-        sum0 = _mm256_add_epi64(sum0, _mm256_mul_epi32(vx_odd, vh0_odd));
-        sum1 = _mm256_add_epi64(sum1, _mm256_mul_epi32(vx, vh1));
-        sum1 = _mm256_add_epi64(sum1, _mm256_mul_epi32(vx_odd, vh1_odd));
-    }
-    alignas(32) int64_t tmp0[4];
-    alignas(32) int64_t tmp1[4];
-    _mm256_store_si256(reinterpret_cast<__m256i *>(tmp0), sum0);
-    _mm256_store_si256(reinterpret_cast<__m256i *>(tmp1), sum1);
-    const int64_t acc0 = tmp0[0] + tmp0[1] + tmp0[2] + tmp0[3];
-    const int64_t acc1 = tmp1[0] + tmp1[1] + tmp1[2] + tmp1[3];
-    const int64_t y0 = (acc0 + (1LL << 23)) >> 24;
-    const int64_t y1 = (acc1 + (1LL << 23)) >> 24;
-    return static_cast<int32_t>(y0 + (((y1 - y0) * static_cast<int64_t>(alpha_q15) + 16384LL) >> 15));
 #else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        return ulac::simd::asrc_convolve32_avx2(x32, h0, h1, alpha_q15);
+    }
+#endif
     return convolve_32_scalar(x32, h0, h1, alpha_q15);
 #endif
 }
@@ -448,41 +392,12 @@ void PolyphaseAsrc::process_unit(const UnitJob &j, uint32_t u, uint32_t w) {
                 }
             }
         }
-#elif defined(ULAC_ASRC_AVX2)
-        for (; o < produced; ++o) {
-            const int32_t *x  = v + static_cast<size_t>(o_ip_[o]) * 8u;
-            const int32_t *h0 = kAsrcSincQ24[o_sub_[o]];
-            const int32_t *h1 = kAsrcSincQ24[o_sub_[o] + 1u];
-            __m256i s0e = _mm256_setzero_si256();
-            __m256i s0o = _mm256_setzero_si256();
-            __m256i s1e = _mm256_setzero_si256();
-            __m256i s1o = _mm256_setzero_si256();
-            for (uint32_t t = 0u; t < kAsrcTaps; ++t) {
-                const __m256i xv  = _mm256_load_si256(reinterpret_cast<const __m256i *>(x + t * 8u));
-                const __m256i xo  = _mm256_srli_epi64(xv, 32);
-                const __m256i hb0 = _mm256_set1_epi32(h0[t]);
-                const __m256i hb1 = _mm256_set1_epi32(h1[t]);
-                s0e = _mm256_add_epi64(s0e, _mm256_mul_epi32(xv, hb0));
-                s0o = _mm256_add_epi64(s0o, _mm256_mul_epi32(xo, hb0));
-                s1e = _mm256_add_epi64(s1e, _mm256_mul_epi32(xv, hb1));
-                s1o = _mm256_add_epi64(s1o, _mm256_mul_epi32(xo, hb1));
-            }
-            const __m256i r24 = _mm256_set1_epi64x((1LL << 23) + (1LL << 62));
-            const __m256i b24 = _mm256_set1_epi64x(1LL << 38);
-            const __m256i r15 = _mm256_set1_epi64x(16384LL + (1LL << 62));
-            const __m256i b15 = _mm256_set1_epi64x(1LL << 47);
-            const __m256i va  = _mm256_set1_epi32(o_alpha_[o]);
-            const __m256i y0e = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(s0e, r24), 24), b24);
-            const __m256i y1e = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(s1e, r24), 24), b24);
-            const __m256i y0o = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(s0o, r24), 24), b24);
-            const __m256i y1o = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(s1o, r24), 24), b24);
-            const __m256i pe  = _mm256_mul_epi32(_mm256_sub_epi64(y1e, y0e), va);
-            const __m256i po  = _mm256_mul_epi32(_mm256_sub_epi64(y1o, y0o), va);
-            const __m256i ye  = _mm256_add_epi64(y0e, _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(pe, r15), 15), b15));
-            const __m256i yo  = _mm256_add_epi64(y0o, _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(po, r15), 15), b15));
-            __m256i y8 = _mm256_or_si256(_mm256_and_si256(ye, _mm256_set1_epi64x(0xFFFFFFFFLL)), _mm256_slli_epi64(yo, 32));
-            y8 = _mm256_min_epi32(_mm256_max_epi32(y8, _mm256_set1_epi32(pcm_min)), _mm256_set1_epi32(pcm_max));
-            _mm256_store_si256(reinterpret_cast<__m256i *>(vo + static_cast<size_t>(o) * 8u), y8);
+#elif defined(ULAC_HAVE_RUNTIME_AVX2)
+        if (ulac::simd::cpu_has_avx2()) {
+            ulac::simd::asrc_process_batch8_avx2(
+                v, vo, produced, o_ip_.data(), o_sub_.data(), o_alpha_.data(),
+                kAsrcSincQ24, kAsrcTaps, pcm_min, pcm_max);
+            o = produced;
         }
 #endif
         for (; o < produced; ++o) {

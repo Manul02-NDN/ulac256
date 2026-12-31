@@ -17,7 +17,7 @@ option(ULAC_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
 option(ULAC_BUILD_TESTS "Build unit tests and benchmarks" ON)
 option(ULAC_BUILD_TOOLS "Build ulac_node and ulac_hubd CLI tools" ON)
 option(ULAC_ENABLE_NO_FP_CHECK "Register CTest check_no_fp.sh for libulac256.a" ON)
-option(ULAC_ENABLE_AVX2 "Enable x86_64 AVX2 256-bit integer SIMD kernels" OFF)
+option(ULAC_ENABLE_AVX2 "Enable runtime-dispatched x86_64 AVX2 256-bit integer SIMD kernels (baseline remains SSE2/SSE4.2)" ON)
 
 find_package(Threads REQUIRED)
 
@@ -51,22 +51,30 @@ target_include_directories(ulac256
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp
 )
 
+set(_ULAC_IS_X86_64 FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" OR CMAKE_OSX_ARCHITECTURES MATCHES "x86_64" OR (MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_GENERATOR_PLATFORM MATCHES "ARM64"))
+    set(_ULAC_IS_X86_64 TRUE)
+endif()
+
+if(ULAC_ENABLE_AVX2 AND _ULAC_IS_X86_64)
+    target_sources(ulac256 PRIVATE src/dsp/ulac_simd_avx2.cpp)
+    target_compile_definitions(ulac256 PRIVATE ULAC_HAVE_RUNTIME_AVX2=1)
+    if(MSVC)
+        set_source_files_properties(src/dsp/ulac_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/dsp/ulac_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
+
 if(MSVC)
     target_compile_options(ulac256 PRIVATE /W4 /WX)
-    if(ULAC_ENABLE_AVX2)
-        target_compile_options(ulac256 PRIVATE /arch:AVX2)
-    endif()
 else()
     target_compile_options(ulac256 PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror
         -fno-math-errno -fno-jump-tables
     )
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" OR CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
-        if(ULAC_ENABLE_AVX2)
-            target_compile_options(ulac256 PRIVATE -mavx2)
-        else()
-            target_compile_options(ulac256 PRIVATE -mssse3)
-        endif()
+    if(_ULAC_IS_X86_64)
+        target_compile_options(ulac256 PRIVATE -mssse3)
     endif()
 endif()
 
@@ -191,6 +199,19 @@ if(ULAC_BUILD_TESTS)
         target_compile_options(test_zero_rt_alloc_and_midi PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME test_zero_rt_alloc_and_midi COMMAND test_zero_rt_alloc_and_midi)
+
+    # ARCH-03B: Runtime CPUID + XGETBV AVX2 vs forced SSE4.2/baseline bit-exact equivalence (rt_alloc == 0)
+    add_executable(test_arch03b_simd_cpuid_equivalence
+        tests/test_signals.cpp
+        tests/test_arch03b_simd_cpuid_equivalence.cpp
+    )
+    target_link_libraries(test_arch03b_simd_cpuid_equivalence PRIVATE ulac256)
+    if(MSVC)
+        target_compile_options(test_arch03b_simd_cpuid_equivalence PRIVATE /W4 /WX)
+    else()
+        target_compile_options(test_arch03b_simd_cpuid_equivalence PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME test_arch03b_simd_cpuid_equivalence COMMAND test_arch03b_simd_cpuid_equivalence)
 
     if(NOT MSVC)
         target_compile_options(test_bit_identity PRIVATE -Wall -Wextra -Werror)

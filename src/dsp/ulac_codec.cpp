@@ -1,12 +1,11 @@
 #include "ulac_internal.hpp"
+#include "ulac/ulac_cpu_simd.hpp"
+#include "ulac_simd_avx2.hpp"
 
 #include <cstring>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define ULAC_DEC_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define ULAC_DEC_AVX2 1
 #endif
 #if !defined(__wasm__)
 #include <atomic>
@@ -411,26 +410,7 @@ void decode_channel_residuals(
  * Samples 0..2 (warm-up) are computed per channel by decode_channel_residuals() before this runs.
  */
 inline void transpose8x8_i32(const int32_t *src, size_t sstride, int32_t *dst, size_t dstride) {
-#if defined(ULAC_DEC_AVX2)
-    __m256i r[8];
-    for (uint32_t k = 0u; k < 8u; ++k) r[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + k * sstride));
-    const __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]), a1 = _mm256_unpackhi_epi32(r[0], r[1]);
-    const __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]), a3 = _mm256_unpackhi_epi32(r[2], r[3]);
-    const __m256i a4 = _mm256_unpacklo_epi32(r[4], r[5]), a5 = _mm256_unpackhi_epi32(r[4], r[5]);
-    const __m256i a6 = _mm256_unpacklo_epi32(r[6], r[7]), a7 = _mm256_unpackhi_epi32(r[6], r[7]);
-    const __m256i b0 = _mm256_unpacklo_epi64(a0, a2), b1 = _mm256_unpackhi_epi64(a0, a2);
-    const __m256i b2 = _mm256_unpacklo_epi64(a1, a3), b3 = _mm256_unpackhi_epi64(a1, a3);
-    const __m256i b4 = _mm256_unpacklo_epi64(a4, a6), b5 = _mm256_unpackhi_epi64(a4, a6);
-    const __m256i b6 = _mm256_unpacklo_epi64(a5, a7), b7 = _mm256_unpackhi_epi64(a5, a7);
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 0u * dstride), _mm256_permute2x128_si256(b0, b4, 0x20));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 1u * dstride), _mm256_permute2x128_si256(b1, b5, 0x20));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 2u * dstride), _mm256_permute2x128_si256(b2, b6, 0x20));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 3u * dstride), _mm256_permute2x128_si256(b3, b7, 0x20));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 4u * dstride), _mm256_permute2x128_si256(b0, b4, 0x31));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 5u * dstride), _mm256_permute2x128_si256(b1, b5, 0x31));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 6u * dstride), _mm256_permute2x128_si256(b2, b6, 0x31));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 7u * dstride), _mm256_permute2x128_si256(b3, b7, 0x31));
-#elif defined(ULAC_DEC_NEON)
+#if defined(ULAC_DEC_NEON)
     for (uint32_t bi = 0u; bi < 8u; bi += 4u) {
         for (uint32_t bj = 0u; bj < 8u; bj += 4u) {
             const int32x4_t r0 = vld1q_s32(src + (bi + 0u) * sstride + bj);
@@ -447,6 +427,12 @@ inline void transpose8x8_i32(const int32_t *src, size_t sstride, int32_t *dst, s
         }
     }
 #else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::codec_transpose8x8_i32_avx2(src, sstride, dst, dstride);
+        return;
+    }
+#endif
     for (uint32_t k = 0u; k < 8u; ++k) for (uint32_t j = 0u; j < 8u; ++j) dst[j * dstride + k] = src[k * sstride + j];
 #endif
 }
@@ -484,39 +470,7 @@ void fixed_vertical8(int32_t *const row[8 * G], const uint32_t *const u[8 * G], 
         }
     }
     /* 2. recursion, x[i] written over rt[i] */
-#if defined(ULAC_DEC_AVX2)
-    {
-        __m256i x1[G], x2[G], x3[G], x1o[G], x2o[G], x3o[G], C1[G], C2[G], C3[G], C1o[G], C2o[G], C3o[G], LOe[G], LOo[G], HIe[G], HIo[G];
-        for (uint32_t g = 0u; g < G; ++g) {
-            int32_t *const *rw = row + g * 8u;
-            x1[g] = _mm256_setr_epi32(rw[0][2], rw[1][2], rw[2][2], rw[3][2], rw[4][2], rw[5][2], rw[6][2], rw[7][2]);
-            x2[g] = _mm256_setr_epi32(rw[0][1], rw[1][1], rw[2][1], rw[3][1], rw[4][1], rw[5][1], rw[6][1], rw[7][1]);
-            x3[g] = _mm256_setr_epi32(rw[0][0], rw[1][0], rw[2][0], rw[3][0], rw[4][0], rw[5][0], rw[6][0], rw[7][0]);
-            x1o[g] = _mm256_srli_epi64(x1[g], 32); x2o[g] = _mm256_srli_epi64(x2[g], 32); x3o[g] = _mm256_srli_epi64(x3[g], 32);
-            C1[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(c1[g])); C1o[g] = _mm256_srli_epi64(C1[g], 32);
-            C2[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(c2[g])); C2o[g] = _mm256_srli_epi64(C2[g], 32);
-            C3[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(c3[g])); C3o[g] = _mm256_srli_epi64(C3[g], 32);
-            LOe[g] = _mm256_setr_epi64x(lo[g][0], lo[g][2], lo[g][4], lo[g][6]); LOo[g] = _mm256_setr_epi64x(lo[g][1], lo[g][3], lo[g][5], lo[g][7]);
-            HIe[g] = _mm256_setr_epi64x(hi[g][0], hi[g][2], hi[g][4], hi[g][6]); HIo[g] = _mm256_setr_epi64x(hi[g][1], hi[g][3], hi[g][5], hi[g][7]);
-        }
-        for (uint32_t t = i0; t < n; ++t) {
-            for (uint32_t g = 0u; g < G; ++g) {
-                /* oldest terms first: the newest sample x[i-1] enters last (short dependency chain) */
-                __m256i pe = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epi32(x3[g], C3[g]), _mm256_mul_epi32(x2[g], C2[g])), _mm256_mul_epi32(x1[g], C1[g]));
-                __m256i po = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epi32(x3o[g], C3o[g]), _mm256_mul_epi32(x2o[g], C2o[g])), _mm256_mul_epi32(x1o[g], C1o[g]));
-                pe = _mm256_blendv_epi8(pe, HIe[g], _mm256_cmpgt_epi64(pe, HIe[g]));
-                pe = _mm256_blendv_epi8(pe, LOe[g], _mm256_cmpgt_epi64(LOe[g], pe));
-                po = _mm256_blendv_epi8(po, HIo[g], _mm256_cmpgt_epi64(po, HIo[g]));
-                po = _mm256_blendv_epi8(po, LOo[g], _mm256_cmpgt_epi64(LOo[g], po));
-                __m256i *rp = reinterpret_cast<__m256i *>(rt[g] + static_cast<size_t>(t) * 8u);
-                const __m256i x = _mm256_add_epi32(_mm256_blend_epi32(pe, _mm256_slli_epi64(po, 32), 0xAA), _mm256_loadu_si256(rp));
-                _mm256_storeu_si256(rp, x);
-                x3[g] = x2[g]; x2[g] = x1[g]; x1[g] = x;
-                x3o[g] = x2o[g]; x2o[g] = x1o[g]; x1o[g] = _mm256_srli_epi64(x, 32);
-            }
-        }
-    }
-#elif defined(ULAC_DEC_NEON)
+#if defined(ULAC_DEC_NEON)
     {
         int32x4_t x1a[G], x1b[G], x2a[G], x2b[G], x3a[G], x3b[G], C1a[G], C1b[G], C2a[G], C2b[G], C3a[G], C3b[G];
         int64x2_t LO[G][4], HI[G][4];
@@ -561,6 +515,15 @@ void fixed_vertical8(int32_t *const row[8 * G], const uint32_t *const u[8 * G], 
         }
     }
 #else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        if constexpr (G == 1u) {
+            ulac::simd::codec_fixed_vertical8_rec_g1_avx2(row, rt[0], c1[0], c2[0], c3[0], lo[0], hi[0], i0, n);
+        } else {
+            ulac::simd::codec_fixed_vertical8_rec_g2_avx2(row, rt[0], rt[1], c1, c2, c3, lo, hi, i0, n);
+        }
+    } else
+#endif
     for (uint32_t g = 0u; g < G; ++g) {
         for (uint32_t k = 0u; k < 8u; ++k) {
             const int32_t *rw = row[g * 8u + k];

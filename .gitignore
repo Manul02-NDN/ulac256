@@ -1,0 +1,12 @@
+build*/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+.DS_Store
+*.log
+*.tmp
+Testing/

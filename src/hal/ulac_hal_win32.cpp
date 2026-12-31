@@ -453,10 +453,11 @@ private:
         const uint32_t frames = std::min(h->burst_frames_, kMaxFrames);
         h->st_.enter(now, h->period_ns());
 
-        /* 1. Capture: deinterleave/convert all ASIO input buffers into 24-bit planar scratch */
+        /* 1. Capture: zero scratch first so any unmapped ASIO channel is strict digital silence (0) */
         const bool has_in  = h->actual_in_ch_ > 0u;
         const bool has_out = h->actual_out_ch_ > 0u;
         if (has_in) {
+            std::memset(h->in_planar_scratch_.data(), 0, static_cast<size_t>(h->actual_in_ch_) * frames * sizeof(int32_t));
             for (const auto &b : h->asio_bufs_) {
                 if (!b.isInput || b.buffers[index] == nullptr || b.channelNum < 0 ||
                     b.channelNum >= static_cast<long>(h->actual_in_ch_)) continue;
@@ -892,8 +893,13 @@ private:
                     const size_t idx = static_cast<size_t>(i) * cap_channels_ + c;
                     int32_t v = 0;
                     if (cap_float32_) {
-                        const float sc = reinterpret_cast<const float *>(data)[idx] * 8388608.0f;
-                        v = sc >= 8388607.0f ? kMax24 : (sc <= -8388608.0f ? kMin24 : static_cast<int32_t>(std::lrintf(sc)));
+                        const float s = reinterpret_cast<const float *>(data)[idx];
+                        if (!std::isfinite(s)) {
+                            v = 0;
+                        } else {
+                            const float sc = std::clamp(s, -1.0f, 1.0f) * 8388608.0f;
+                            v = sc >= 8388607.0f ? kMax24 : (sc <= -8388608.0f ? kMin24 : static_cast<int32_t>(std::lrintf(sc)));
+                        }
                     } else if (cap_pcm_bytes_ == 2u) {
                         v = static_cast<int32_t>(reinterpret_cast<const int16_t *>(data)[idx]) * 256;
                     } else if (cap_pcm_bytes_ == 3u) {

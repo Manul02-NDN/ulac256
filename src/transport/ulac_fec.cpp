@@ -1,4 +1,6 @@
 #include "ulac_fec.hpp"
+#include "ulac/ulac_cpu_simd.hpp"
+#include "ulac_simd_avx2.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -7,9 +9,6 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define ULAC_HAS_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define ULAC_HAS_AVX2 1
 #elif defined(__SSSE3__)
 #include <tmmintrin.h>
 #define ULAC_HAS_SSSE3 1
@@ -153,18 +152,20 @@ void gf256_mul_add_region(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t
             const uint8x16_t s = vld1q_u8(src + i);
             vst1q_u8(dst + i, veorq_u8(d, s));
         }
-#elif defined(ULAC_HAS_AVX2)
-        for (; i + 32u <= len; i += 32u) {
-            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + i));
-            const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_xor_si256(d, s));
+#else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+        if (ulac::simd::cpu_has_avx2()) {
+            ulac::simd::fec_xor_region_avx2(dst, src, len);
+            return;
         }
-#elif defined(ULAC_HAS_SSSE3)
+#endif
+#if defined(ULAC_HAS_SSSE3)
         for (; i + 16u <= len; i += 16u) {
             const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst + i));
             const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
             _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), _mm_xor_si128(d, s));
         }
+#endif
 #endif
         for (; i < len; ++i) dst[i] ^= src[i];
         return;
@@ -182,22 +183,14 @@ void gf256_mul_add_region(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t
         const uint8x16_t p  = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
         vst1q_u8(dst + i, veorq_u8(d, p));
     }
-#elif defined(ULAC_HAS_AVX2)
-    const __m128i tbl_lo128 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_lo[coef]));
-    const __m128i tbl_hi128 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_hi[coef]));
-    const __m256i tbl_lo    = _mm256_broadcastsi128_si256(tbl_lo128);
-    const __m256i tbl_hi    = _mm256_broadcastsi128_si256(tbl_hi128);
-    const __m256i mask0f    = _mm256_set1_epi8(0x0F);
-    for (; i + 32u <= len; i += 32u) {
-        const __m256i s  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
-        const __m256i d  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + i));
-        const __m256i lo = _mm256_and_si256(s, mask0f);
-        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask0f);
-        const __m256i p  = _mm256_xor_si256(_mm256_shuffle_epi8(tbl_lo, lo),
-                                            _mm256_shuffle_epi8(tbl_hi, hi));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_xor_si256(d, p));
+#else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::fec_gf256_mul_add_avx2(dst, src, kGf.mul_lo[coef], kGf.mul_hi[coef], len);
+        return;
     }
-#elif defined(ULAC_HAS_SSSE3)
+#endif
+#if defined(ULAC_HAS_SSSE3)
     const __m128i tbl_lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_lo[coef]));
     const __m128i tbl_hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_hi[coef]));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -209,6 +202,7 @@ void gf256_mul_add_region(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t
         const __m128i p  = _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, lo), _mm_shuffle_epi8(tbl_hi, hi));
         _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), _mm_xor_si128(d, p));
     }
+#endif
 #endif
 
     const uint8_t *lo = kGf.mul_lo[coef];
@@ -232,17 +226,14 @@ void gf256_mul_set_region(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t
         const uint8x16_t s = vld1q_u8(src + i);
         vst1q_u8(dst + i, veorq_u8(vqtbl1q_u8(tbl_lo, vandq_u8(s, mask0f)), vqtbl1q_u8(tbl_hi, vshrq_n_u8(s, 4))));
     }
-#elif defined(ULAC_HAS_AVX2)
-    const __m256i tbl_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_lo[coef])));
-    const __m256i tbl_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_hi[coef])));
-    const __m256i mask0f = _mm256_set1_epi8(0x0F);
-    for (; i + 32u <= len; i += 32u) {
-        const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
-        const __m256i p = _mm256_xor_si256(_mm256_shuffle_epi8(tbl_lo, _mm256_and_si256(s, mask0f)),
-                                           _mm256_shuffle_epi8(tbl_hi, _mm256_and_si256(_mm256_srli_epi16(s, 4), mask0f)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), p);
+#else
+#if defined(ULAC_HAVE_RUNTIME_AVX2)
+    if (ulac::simd::cpu_has_avx2()) {
+        ulac::simd::fec_gf256_mul_set_avx2(dst, src, kGf.mul_lo[coef], kGf.mul_hi[coef], len);
+        return;
     }
-#elif defined(ULAC_HAS_SSSE3)
+#endif
+#if defined(ULAC_HAS_SSSE3)
     const __m128i tbl_lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_lo[coef]));
     const __m128i tbl_hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kGf.mul_hi[coef]));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
@@ -251,6 +242,7 @@ void gf256_mul_set_region(uint8_t *dst, const uint8_t *src, uint8_t coef, size_t
         _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i),
                          _mm_xor_si128(_mm_shuffle_epi8(tbl_lo, _mm_and_si128(s, mask0f)), _mm_shuffle_epi8(tbl_hi, _mm_and_si128(_mm_srli_epi16(s, 4), mask0f))));
     }
+#endif
 #endif
     const uint8_t *lo = kGf.mul_lo[coef];
     const uint8_t *hi = kGf.mul_hi[coef];
