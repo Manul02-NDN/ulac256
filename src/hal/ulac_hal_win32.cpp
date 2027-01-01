@@ -185,17 +185,15 @@ struct CbStats {
 
     void reset() {
         count = 0u; xruns = 0u; busy_ns = 0; n = 0u; last_ns = 0;
-        jit.assign(65536u, 0u);
+        jit.assign(4096u, 0u);
     }
     void reset_clock() { last_ns = 0; }
     void enter(int64_t now, int64_t period_ns) {
-        if (last_ns != 0 && period_ns > 0) {
+        if (last_ns != 0 && period_ns > 0 && !jit.empty()) {
             const int64_t dev = std::llabs((now - last_ns) - period_ns);
             const uint32_t i = n.load(std::memory_order_relaxed);
-            if (i < jit.size()) {
-                jit[i] = static_cast<uint32_t>(dev / 1000);
-                n.store(i + 1u, std::memory_order_release);
-            }
+            jit[i & 4095u] = static_cast<uint32_t>(dev / 1000);
+            n.store(i + 1u, std::memory_order_release);
             if (now - last_ns > 2 * period_ns) xruns.fetch_add(1u, std::memory_order_relaxed);
         }
         last_ns = now;
@@ -226,6 +224,15 @@ public:
         com_ok_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
         in_planar_scratch_.assign(max_ch * kMaxFrames, 0);
         out_planar_scratch_.assign(max_ch * kMaxFrames, 0);
+        src_cb_scratch_.assign(max_ch * kMaxFrames, 0);
+        src_fifo_.assign(max_ch * kSrcFifoCap, 0);
+        src_hist_.assign(max_ch * 4u, 0);
+        src_fifo_r_ = 0u;
+        src_fifo_w_ = 0u;
+        src_phase_  = 0.0;
+        src_primed_ = false;
+        asio_clk_t0_ns_ = 0;
+        asio_clk_frames_ = 0u;
         st_.reset();
         dma_armed_.store(!cfg_.defer_dma_start, std::memory_order_release);
 
@@ -334,7 +341,8 @@ public:
         t.buffer_denied          = denied_.load(std::memory_order_relaxed);
         t.actual_input_channels  = actual_in_ch_;
         t.actual_output_channels = actual_out_ch_;
-        const uint32_t n = st_.n.load(std::memory_order_acquire);
+        const uint32_t n_tot = st_.n.load(std::memory_order_acquire);
+        const uint32_t n = std::min<uint32_t>(n_tot, static_cast<uint32_t>(st_.jit.size()));
         if (n > 0u) {
             std::vector<uint32_t> v(st_.jit.begin(), st_.jit.begin() + n);
             std::sort(v.begin(), v.end());
@@ -348,12 +356,90 @@ public:
         return t;
     }
 
+    uint32_t fast_burst_frames() const override { return burst_frames_; }
+    double   fast_clock_ppm() const override { return clk_ppm_.load(std::memory_order_relaxed); }
+    uint64_t fast_xruns() const override { return st_.xruns.load(std::memory_order_relaxed); }
+
 private:
     enum class Mode { None, Asio, WasapiShared, WasapiExclusive };
-    static constexpr uint32_t kMaxFrames = 4096u;
+    static constexpr uint32_t kMaxFrames  = 4096u;
+    static constexpr uint32_t kSrcFifoCap = 8192u; /* power-of-two per-channel SRC FIFO */
 
     int64_t period_ns() const {
         return actual_sr_ > 0u ? (static_cast<int64_t>(burst_frames_) * 1000000000LL) / actual_sr_ : 0;
+    }
+
+    static int32_t hermite4_i24(const int32_t *h, float mu) noexcept {
+        const float y0 = static_cast<float>(h[0]);
+        const float y1 = static_cast<float>(h[1]);
+        const float y2 = static_cast<float>(h[2]);
+        const float y3 = static_cast<float>(h[3]);
+        const float c0 = y1;
+        const float c1 = 0.5f * (y2 - y0);
+        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        const float v  = ((c3 * mu + c2) * mu + c1) * mu + c0;
+        if (v >= 8388607.0f) return 8388607;
+        if (v <= -8388608.0f) return -8388608;
+        return static_cast<int32_t>(std::lrintf(v));
+    }
+
+    void run_user_cb_resampled_out(bool has_in, uint32_t out_frames, int64_t now) {
+        const uint32_t n_out = std::min(out_frames, kMaxFrames);
+        const uint32_t nch   = actual_out_ch_;
+        if (nch == 0u || n_out == 0u) return;
+
+        const double step = static_cast<double>(cfg_.sample_rate_hz) / static_cast<double>(actual_sr_);
+        const uint32_t pull_chunk = std::clamp<uint32_t>(cfg_.frames_per_callback > 0u ? cfg_.frames_per_callback : 48u, 32u, 512u);
+        const uint32_t fmask = kSrcFifoCap - 1u;
+
+        auto pull_engine_block = [&]() {
+            std::memset(src_cb_scratch_.data(), 0, static_cast<size_t>(nch) * pull_chunk * sizeof(int32_t));
+            if (cb_) {
+                cb_(has_in ? in_planar_scratch_.data() : nullptr, src_cb_scratch_.data(), pull_chunk, now);
+            }
+            for (uint32_t c = 0u; c < nch; ++c) {
+                int32_t *fifo_c = src_fifo_.data() + static_cast<size_t>(c) * kSrcFifoCap;
+                const int32_t *sc = src_cb_scratch_.data() + static_cast<size_t>(c) * pull_chunk;
+                for (uint32_t i = 0u; i < pull_chunk; ++i) {
+                    fifo_c[(src_fifo_w_ + i) & fmask] = sc[i];
+                }
+            }
+            src_fifo_w_ += pull_chunk;
+        };
+
+        auto pop_one_to_hist = [&]() {
+            if (src_fifo_w_ == src_fifo_r_) pull_engine_block();
+            for (uint32_t c = 0u; c < nch; ++c) {
+                int32_t *hc = src_hist_.data() + static_cast<size_t>(c) * 4u;
+                const int32_t *fifo_c = src_fifo_.data() + static_cast<size_t>(c) * kSrcFifoCap;
+                hc[0] = hc[1];
+                hc[1] = hc[2];
+                hc[2] = hc[3];
+                hc[3] = fifo_c[src_fifo_r_ & fmask];
+            }
+            ++src_fifo_r_;
+        };
+
+        if (!src_primed_) {
+            for (int k = 0; k < 4; ++k) pop_one_to_hist();
+            src_phase_  = 0.0;
+            src_primed_ = true;
+        }
+
+        for (uint32_t i = 0u; i < n_out; ++i) {
+            while (src_phase_ >= 1.0) {
+                pop_one_to_hist();
+                src_phase_ -= 1.0;
+            }
+            const float mu = static_cast<float>(src_phase_);
+            for (uint32_t c = 0u; c < nch; ++c) {
+                const int32_t *hc = src_hist_.data() + static_cast<size_t>(c) * 4u;
+                out_planar_scratch_[static_cast<size_t>(c) * n_out + i] = hermite4_i24(hc, mu);
+            }
+            src_phase_ += step;
+        }
+        st_.busy_ns.fetch_add(qpc_ns() - now, std::memory_order_relaxed);
     }
 
     void run_user_cb(bool has_in, bool has_out, uint32_t frames, int64_t now) {
@@ -452,6 +538,19 @@ private:
         const int64_t now = qpc_ns();
         const uint32_t frames = std::min(h->burst_frames_, kMaxFrames);
         h->st_.enter(now, h->period_ns());
+        if (h->actual_sr_ > 0u) {
+            if (h->asio_clk_t0_ns_ == 0) {
+                h->asio_clk_t0_ns_ = now;
+                h->asio_clk_frames_ = 0u;
+            } else {
+                h->asio_clk_frames_ += frames;
+                const double el_s = static_cast<double>(now - h->asio_clk_t0_ns_) * 1e-9;
+                if (el_s > 1.0) {
+                    const double ppm = ((static_cast<double>(h->asio_clk_frames_) / static_cast<double>(h->actual_sr_)) / el_s - 1.0) * 1e6;
+                    h->clk_ppm_.store(std::clamp(ppm, -5000.0, 5000.0), std::memory_order_relaxed);
+                }
+            }
+        }
 
         /* 1. Capture: zero scratch first so any unmapped ASIO channel is strict digital silence (0) */
         const bool has_in  = h->actual_in_ch_ > 0u;
@@ -504,6 +603,10 @@ private:
 
     bool open_asio() {
         for (const auto &d : list_asio_drivers()) {
+            if (cfg_.device.empty() &&
+                (d.name.find("CrossLink") != std::string::npos || d.name.find("LanVid") != std::string::npos)) {
+                continue; /* Never self-loop into our own virtual ASIO bus when picking default physical ASIO! */
+            }
             if (!cfg_.device.empty() && d.name.find(cfg_.device) == std::string::npos) continue;
             if (try_asio(d)) return true;
         }
@@ -963,7 +1066,7 @@ private:
             if (!excl) {
                 UINT32 padding = 0;
                 client_->GetCurrentPadding(&padding);
-                frames = std::min<UINT32>(cap_frames_ - padding, burst_frames_);
+                frames = (cap_frames_ > padding) ? (cap_frames_ - padding) : 0u;
                 if (frames == 0u) continue;
             }
             frames = std::min<UINT32>(frames, kMaxFrames);
@@ -977,8 +1080,13 @@ private:
 
             const bool has_in  = (capture_client_ != nullptr && actual_in_ch_ > 0u);
             const bool has_out = (actual_out_ch_ > 0u);
+            const bool need_out_src = has_out && !excl && cfg_.sample_rate_hz > 0u && actual_sr_ > 0u && actual_sr_ != cfg_.sample_rate_hz;
             if (has_in) drain_wasapi_capture(frames);
-            run_user_cb(has_in, has_out, frames, now);
+            if (need_out_src) {
+                run_user_cb_resampled_out(has_in, frames, now);
+            } else {
+                run_user_cb(has_in, has_out, frames, now);
+            }
 
             if (clock_ != nullptr) {
                 UINT64 pos = 0, q = 0;
@@ -1066,6 +1174,15 @@ private:
     CbStats                     st_;
     std::vector<int32_t>        in_planar_scratch_;
     std::vector<int32_t>        out_planar_scratch_;
+    std::vector<int32_t>        src_cb_scratch_;
+    std::vector<int32_t>        src_fifo_;
+    std::vector<int32_t>        src_hist_;
+    uint32_t                    src_fifo_r_ = 0u;
+    uint32_t                    src_fifo_w_ = 0u;
+    double                      src_phase_  = 0.0;
+    bool                        src_primed_ = false;
+    int64_t                     asio_clk_t0_ns_ = 0;
+    uint64_t                    asio_clk_frames_ = 0u;
 };
 
 std::atomic<Win32AudioHal *> Win32AudioHal::s_self{nullptr};

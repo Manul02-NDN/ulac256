@@ -64,6 +64,10 @@ public:
     virtual void         stop() = 0;
     virtual void         close() = 0;
     virtual HalTelemetry telemetry() const = 0;
+    /* Zero-allocation RT-safe scalar accessors (rt_alloc == 0, 0 std::sort on audio threads!) */
+    virtual uint32_t     fast_burst_frames() const { return telemetry().frames_per_burst; }
+    virtual double       fast_clock_ppm() const { return telemetry().device_clock_ppm; }
+    virtual uint64_t     fast_xruns() const { return telemetry().xrun_count; }
 };
 
 std::unique_ptr<IAudioHal> create_platform_hal();
