@@ -1,13 +1,13 @@
 # ULAC-256 (`libulac256`) — Нормативний `0-FP` 256-Канальний Кодек, `RAID-6 FEC` та `Q24 Polyphase ASRC`
 
-[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
-[![ChronoOS Server](https://img.shields.io/badge/ChronoOS-v2.4.0-2EA043?style=flat-square)](https://github.com/Manul02-NDN/ChronoOS/releases/latest)
+[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.1-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![ChronoOS Server](https://img.shields.io/badge/ChronoOS-v2.4.1-2EA043?style=flat-square)](https://github.com/Manul02-NDN/ChronoOS/releases/latest)
 [![Normative 0-FP](https://img.shields.io/badge/Normative_Core-15%2F15_Objects_0_FP-success?style=flat-square)](scripts/check_no_fp.sh)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-> **English Summary:** **ULAC-256 (`libulac256`)** is a 100% sovereign open-source (`MIT`) deterministic integer-only (`15/15` objects verified `0 FP`) 256-channel broadcast audio codec, `RAID-6 / Cauchy` packet erasure engine, `0.50 ms` stage IEM framing (`24` samples @ `48 kHz`), `Q24` SIMD polyphase asynchronous sample-rate converter (`110+ dB THD+N`), and `LAN MIDI2` transport (`rt_alloc == 0`). Built with an `SSE4.2 / SSSE3` baseline and runtime `CPUID + XGETBV` dispatch to `AVX2`, it powers **CrossLink Studio**, **BroadcastDAW**, and **ChronoOS v2.4.0**.
+> **English Summary:** **ULAC-256 (`libulac256`)** is a 100% sovereign open-source (`MIT`) deterministic integer-only (`15/15` objects verified `0 FP`) 256-channel broadcast audio codec, `RAID-6 / Cauchy` packet erasure engine, `0.50 ms` stage IEM framing (`24` samples @ `48 kHz`), `Q24` SIMD polyphase asynchronous sample-rate converter (`110+ dB THD+N`), zero-alloc RT audio HAL (`Hermite` WASAPI SRC + lock-free clock/burst telemetry), and `LAN MIDI2` transport (`rt_alloc == 0`). Built with an `SSE4.2 / SSSE3` baseline and runtime `CPUID + XGETBV` dispatch to `AVX2`, it powers **CrossLink Studio**, **BroadcastDAW v6.5.1**, and **ChronoOS v2.4.1**.
 
-**ULAC-256 (`libulac256`)** — детермінований цілочисельний аудіокодек та мережевий AoIP-транспорт жорсткого реального часу до **256 каналів** (`48 / 96 кГц`, `16 / 24 біти`), який забезпечує звукове ядро комплексу **[LanVid & CrossLink Studio Suite v6.5.0](https://github.com/Manul02-NDN/lanvid/releases/latest)** і серверної ОС **[ChronoOS v2.4.0](https://github.com/Manul02-NDN/ChronoOS/releases/latest)**.
+**ULAC-256 (`libulac256`)** — детермінований цілочисельний аудіокодек та мережевий AoIP-транспорт жорсткого реального часу до **256 каналів** (`48 / 96 кГц`, `16 / 24 біти`), який забезпечує звукове ядро комплексу **[LanVid & CrossLink Studio Suite v6.5.1](https://github.com/Manul02-NDN/lanvid/releases/latest)** і серверної ОС **[ChronoOS v2.4.1](https://github.com/Manul02-NDN/ChronoOS/releases/latest)**.
 
 ---
 
